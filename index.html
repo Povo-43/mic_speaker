@@ -1,191 +1,259 @@
 <!doctype html>
 <html lang="ja">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>マイク増幅プレイヤー</title>
-  <style>
-    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,"Hiragino Kaku Gothic ProN",Meiryo, sans-serif;margin:2rem;background:#f7f7fb;color:#111}
-    .card{max-width:720px;margin:0 auto;padding:1.2rem;border-radius:12px;background:#fff;box-shadow:0 6px 18px rgba(16,24,40,0.06)}
-    h1{font-size:1.25rem;margin:0 0 0.6rem}
-    .row{display:flex;gap:0.6rem;align-items:center}
-    label{font-size:0.9rem}
-    input[type=range]{width:100%}
-    button{padding:0.5rem 0.9rem;border-radius:8px;border:1px solid #ddd;background:#fff;cursor:pointer}
-    button.primary{background:#2563eb;color:#fff;border:none}
-    .controls{display:grid;grid-template-columns:1fr auto;gap:0.6rem;margin-top:0.8rem}
-    .meter{height:10px;background:#eceff7;border-radius:6px;overflow:hidden}
-    .meter > i{display:block;height:100%;width:0%;background:linear-gradient(90deg,#60a5fa,#3b82f6)}
-    small{color:#556;display:block;margin-top:0.4rem}
-    footer{font-size:0.85rem;color:#666;margin-top:1rem}
-    .danger{color:#b91c1c}
-  </style>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Mic → Amplify (with anti-feedback)</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Hiragino Kaku Gothic ProN", "Noto Sans JP"; padding: 18px; max-width:900px; margin:auto; }
+  h1{font-size:1.3rem}
+  .controls { display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin:10px 0; }
+  label{font-size:0.95rem}
+  input[type=range]{width:220px}
+  canvas{border:1px solid #ddd; width:100%; height:80px; display:block}
+  .note{font-size:0.9rem;color:#444}
+  button{padding:8px 12px;border-radius:6px;border:1px solid #bbb;background:#f6f6f6}
+</style>
 </head>
 <body>
-  <div class="card">
-    <h1>マイクで拾った音を増幅してスピーカーへ出力するデモ</h1>
-    <p>ブラウザのマイクを使い、音量（ゲイン）を調整してスピーカーへ出力します。ハウリング（ハウリング）を防ぐため、ヘッドフォン使用を推奨します。</p>
+<h1>マイク → 増幅（ハウリング対策付き）</h1>
 
-    <div class="controls">
-      <div>
-        <div class="row">
-          <button id="startBtn" class="primary">開始</button>
-          <button id="stopBtn" disabled>停止</button>
-          <button id="muteBtn" disabled>ミュート</button>
-        </div>
+<div class="controls">
+  <button id="startBtn">開始</button>
+  <button id="stopBtn" disabled>停止</button>
+  <label>ゲイン:
+    <input id="gainSlider" type="range" min="0" max="6" value="1" step="0.01" />
+    <span id="gainVal">1.00x</span>
+  </label>
+  <label><input id="muteChk" type="checkbox"/> ミュート</label>
+  <label><input id="autoNotchChk" type="checkbox" checked/> 自動ノッチフィルタ</label>
+</div>
 
-        <div style="margin-top:0.8rem">
-          <label for="gain">増幅（ゲイン）: <span id="gainValue">1.0</span>×</label>
-          <input id="gain" type="range" min="0" max="10" step="0.01" value="1">
-          <small>高すぎるとノイズやハウリングの原因になります。</small>
-        </div>
-      </div>
+<div class="note">
+  推奨: スピーカーからの再生をマイクが拾うとハウリングが起きます。**ヘッドホン（耳掛け／インイヤー）を使う**のが最も確実です。ボリュームは小さめから上げてください。
+</div>
 
-      <div style="width:260px">
-        <label>入力レベル</label>
-        <div class="meter" aria-hidden="true"><i id="meterBar"></i></div>
-        <small id="meterDb">-∞ dB</small>
+<canvas id="viz" width="800" height="120"></canvas>
 
-        <div style="margin-top:0.8rem">
-          <label>サンプルレート / ステータス</label>
-          <div id="status">未開始</div>
-        </div>
-      </div>
-    </div>
+<script>
+(async function(){
+  const startBtn = document.getElementById('startBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const gainSlider = document.getElementById('gainSlider');
+  const gainVal = document.getElementById('gainVal');
+  const muteChk = document.getElementById('muteChk');
+  const autoNotchChk = document.getElementById('autoNotchChk');
+  const canvas = document.getElementById('viz');
+  const ctx = canvas.getContext('2d');
 
-    <footer>
-      注意: ブラウザによっては自動利得制御（AGC）、エコーキャンセル等が有効になり、期待どおりの増幅にならない場合があります。<span class="danger">スピーカーで直接再生するとハウリングが発生する可能性があります。</span>
-    </footer>
-  </div>
+  let ac = null;
+  let stream = null;
+  let src = null;
+  let gainNode = null;
+  let hpFilter = null;
+  let compressor = null;
+  let analyser = null;
+  let notch = null;
 
-  <script>
-    // シンプルで分かりやすい実装
-    let audioCtx = null;
-    let mediaStream = null;
-    let sourceNode = null;
-    let gainNode = null;
-    let analyser = null;
-    let meterInterval = null;
-    let destination = null;
-    const startBtn = document.getElementById('startBtn');
-    const stopBtn = document.getElementById('stopBtn');
-    const muteBtn = document.getElementById('muteBtn');
-    const gainSlider = document.getElementById('gain');
-    const gainValue = document.getElementById('gainValue');
-    const meterBar = document.getElementById('meterBar');
-    const meterDb = document.getElementById('meterDb');
-    const status = document.getElementById('status');
+  // auto-notch detection state
+  let detectInterval = null;
+  let lastNotchFreq = 0;
+  const MIN_PEAK_DB = -40; // 閾値：ピークがこのdBより大きければノッチを入れる
+  const COOLDOWN_MS = 800; // ノッチ周波数変更の最小間隔
+  let lastNotchSetTime = 0;
 
-    async function start() {
-      try {
-        // AudioContextはユーザー操作で作る（ブラウザの自動再生制限回避）
-        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  function drawViz() {
+    if (!analyser) return;
+    requestAnimationFrame(drawViz);
+    const fftSize = analyser.fftSize;
+    const buf = new Uint8Array(fftSize/2);
+    analyser.getByteFrequencyData(buf);
 
-        // マイク取得: echoCancellation等はブラウザがサポートしていればオプションで無効にできます。
-        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    ctx.clearRect(0,0,canvas.width, canvas.height);
+    const w = canvas.width;
+    const h = canvas.height;
+    const barWidth = w / buf.length;
 
-        sourceNode = audioCtx.createMediaStreamSource(mediaStream);
-        gainNode = audioCtx.createGain();
-        analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 2048;
-
-        // 出力先: そのままAudioContextのデフォルト出力を使用
-        destination = audioCtx.destination;
-
-        // 初期ゲイン
-        gainNode.gain.value = parseFloat(gainSlider.value);
-
-        // 接続: マイク -> (analyser) -> gain -> destination
-        sourceNode.connect(analyser);
-        analyser.connect(gainNode);
-        gainNode.connect(destination);
-
-        // UI更新
-        startBtn.disabled = true;
-        stopBtn.disabled = false;
-        muteBtn.disabled = false;
-        status.textContent = `再生中 — sampleRate: ${audioCtx.sampleRate} Hz`;
-
-        // メータ更新開始
-        startMeter();
-
-      } catch (err) {
-        console.error(err);
-        alert('マイクの取得に失敗しました。許可を与えたか、別のアプリが使用していないか確認してください。\n' + err.message);
-      }
+    for (let i=0;i<buf.length;i++){
+      const v = buf[i]/255;
+      const x = i * barWidth;
+      const y = h - v*h;
+      ctx.fillStyle = 'rgba(40,120,200,0.9)';
+      ctx.fillRect(x, y, barWidth*0.9, v*h);
     }
+    // draw notch freq indicator
+    if (lastNotchFreq > 0) {
+      const nyquist = ac.sampleRate/2;
+      const idx = Math.round((lastNotchFreq/nyquist) * buf.length);
+      const x = idx * barWidth;
+      ctx.fillStyle = 'rgba(255,0,0,0.6)';
+      ctx.fillRect(x,0,2,h);
+      ctx.fillStyle = '#900';
+      ctx.fillText('notch ' + Math.round(lastNotchFreq) + ' Hz', 6, 12);
+    }
+  }
 
-    function stop() {
-      // 切断してリソース開放
-      if (meterInterval) { clearInterval(meterInterval); meterInterval = null; }
-      if (sourceNode) { try { sourceNode.disconnect(); } catch(_){} sourceNode = null; }
-      if (analyser) { try { analyser.disconnect(); } catch(_){} analyser = null; }
-      if (gainNode) { try { gainNode.disconnect(); } catch(_){} gainNode = null; }
-      if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
-      if (audioCtx) { try { audioCtx.close(); } catch(_){} audioCtx = null; }
+  async function start() {
+    try {
+      startBtn.disabled = true;
+      // getUserMedia の制約：エコーキャンセルとノイズ抑制を有効にする（ただし自動AGCは切る）
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: false
+        },
+        video: false
+      });
 
+      ac = new (window.AudioContext || window.webkitAudioContext)();
+      src = ac.createMediaStreamSource(stream);
+
+      // ハイパス（低周波振動除去）
+      hpFilter = ac.createBiquadFilter();
+      hpFilter.type = 'highpass';
+      hpFilter.frequency.value = 80; // 80Hz 以下をカット（調整可）
+      hpFilter.Q.value = 0.7;
+
+      // アナライザ（可視化＆ピーク検出）
+      analyser = ac.createAnalyser();
+      analyser.fftSize = 2048;
+
+      // ゲイン（ユーザー操作で増幅）
+      gainNode = ac.createGain();
+      gainNode.gain.value = parseFloat(gainSlider.value);
+
+      // コンプレッサ（急激なピークを抑える）
+      compressor = ac.createDynamicsCompressor();
+      // ここは控えめに設定（必要に応じ調整）
+      compressor.threshold.value = -10;
+      compressor.knee.value = 12;
+      compressor.ratio.value = 6;
+      compressor.attack.value = 0.005;
+      compressor.release.value = 0.25;
+
+      // ノッチ（自動検出で頻度をセット）
+      notch = ac.createBiquadFilter();
+      notch.type = 'notch';
+      notch.frequency.value = 1000;
+      notch.Q.value = 30; // 高いQ で鋭いノッチ（慎重に）
+      // 初期は bypass（ゲイン1） — we'll insert node but toggle by freq/dB checks
+
+      // 接続： source -> hp -> analyser -> (notch) -> gain -> compressor -> destination
+      src.connect(hpFilter);
+      hpFilter.connect(analyser);
+      analyser.connect(notch);
+      notch.connect(gainNode);
+      gainNode.connect(compressor);
+      compressor.connect(ac.destination);
+
+      drawViz();
+      stopBtn.disabled = false;
+
+      // auto-notch 検出ループ
+      if (autoNotchChk.checked) startAutoNotch();
+
+      // safety: mute checkbox handling
+      updateMute();
+
+    } catch (err) {
+      console.error(err);
+      alert('マイク取得に失敗しました: ' + err.message);
       startBtn.disabled = false;
-      stopBtn.disabled = true;
-      muteBtn.disabled = true;
-      status.textContent = '停止中';
-      meterBar.style.width = '0%';
-      meterDb.textContent = '-∞ dB';
     }
+  }
 
-    function toggleMute() {
-      if (!gainNode) return;
-      if (gainNode.gain.value !== 0) {
-        gainNode.gain._prev = gainNode.gain.value; // 保存
-        gainNode.gain.value = 0;
-        muteBtn.textContent = 'ミュート解除';
-      } else {
-        gainNode.gain.value = gainNode.gain._prev || parseFloat(gainSlider.value);
-        muteBtn.textContent = 'ミュート';
+  function stop() {
+    stopBtn.disabled = true;
+    startBtn.disabled = false;
+    if (detectInterval) {
+      clearInterval(detectInterval); detectInterval = null;
+    }
+    if (stream) {
+      stream.getTracks().forEach(t => t.stop());
+      stream = null;
+    }
+    if (ac) {
+      try { ac.close(); } catch(e){}
+      ac = null;
+    }
+    src = null; gainNode = null; analyser = null; notch = null; hpFilter = null; compressor = null;
+    lastNotchFreq = 0;
+  }
+
+  function updateGainUI() {
+    const g = parseFloat(gainSlider.value);
+    gainVal.textContent = g.toFixed(2) + 'x';
+    if (gainNode) gainNode.gain.value = g;
+  }
+
+  function updateMute() {
+    const m = muteChk.checked;
+    if (gainNode) gainNode.gain.value = m ? 0 : parseFloat(gainSlider.value);
+  }
+
+  function startAutoNotch() {
+    if (!analyser || !ac || !notch) return;
+    const fftSize = analyser.fftSize;
+    const buf = new Float32Array(fftSize/2);
+    const sampleRate = ac.sampleRate;
+    detectInterval = setInterval(()=>{
+      analyser.getFloatFrequencyData(buf); // dB values (negative)
+      // find max bin
+      let maxVal = -Infinity;
+      let maxIdx = -1;
+      for (let i=0;i<buf.length;i++){
+        if (buf[i] > maxVal) { maxVal = buf[i]; maxIdx = i; }
       }
+      // convert bin to frequency
+      const nyquist = sampleRate / 2;
+      const freq = maxIdx * nyquist / buf.length;
+      const now = Date.now();
+
+      // If peak loud enough and not very low freq (ignore <120Hz) and cooldown passed -> set notch
+      if (maxVal > MIN_PEAK_DB && freq > 120 && (now - lastNotchSetTime) > COOLDOWN_MS) {
+        // don't set notch near voice fundamental typically <300Hz; but feedback often at resonant freq -> let user test
+        // set notch
+        notch.frequency.setTargetAtTime(freq, ac.currentTime, 0.02);
+        notch.Q.setTargetAtTime(25, ac.currentTime, 0.02);
+        lastNotchFreq = freq;
+        lastNotchSetTime = now;
+        // slowly relax notch after some time (clearing)
+        setTimeout(()=> {
+          // reduce notch effect gradually to avoid permanent aggressive filtering
+          notch.Q.setTargetAtTime(1, ac.currentTime, 0.5);
+          // and clear lastNotchFreq after relaxation
+          setTimeout(()=>{ lastNotchFreq = 0; }, 700);
+        }, 2000);
+      }
+    }, 220); // roughly 4-5 times/sec
+  }
+
+  // UI events
+  startBtn.addEventListener('click', async () => {
+    await start();
+  });
+  stopBtn.addEventListener('click', () => {
+    stop();
+  });
+  gainSlider.addEventListener('input', () => {
+    updateGainUI();
+  });
+  muteChk.addEventListener('change', () => updateMute());
+  autoNotchChk.addEventListener('change', () => {
+    if (!analyser) return;
+    if (autoNotchChk.checked) {
+      if (!detectInterval) startAutoNotch();
+    } else {
+      if (detectInterval) { clearInterval(detectInterval); detectInterval = null; lastNotchFreq = 0; }
+      // reset notch Q
+      if (notch && ac) notch.Q.setTargetAtTime(1, ac.currentTime, 0.02);
     }
+  });
 
-    gainSlider.addEventListener('input', (e) => {
-      const v = parseFloat(e.target.value);
-      gainValue.textContent = v.toFixed(2);
-      if (gainNode) gainNode.gain.value = v;
-    });
-
-    startBtn.addEventListener('click', () => start());
-    stopBtn.addEventListener('click', () => stop());
-    muteBtn.addEventListener('click', () => toggleMute());
-
-    // 簡易VUメーター
-    function startMeter() {
-      const bufferLength = analyser.frequencyBinCount;
-      const data = new Uint8Array(bufferLength);
-
-      meterInterval = setInterval(() => {
-        if (!analyser) return;
-        analyser.getByteTimeDomainData(data);
-        // RMS（Root Mean Square）で音量を計算
-        let sum = 0;
-        for (let i = 0; i < bufferLength; i++) {
-          let v = (data[i] - 128) / 128; // -1 .. 1
-          sum += v * v;
-        }
-        let rms = Math.sqrt(sum / bufferLength);
-        // dB変換
-        let db = 20 * Math.log10(rms || 1e-8);
-        if (!isFinite(db)) db = -Infinity;
-        meterDb.textContent = db === -Infinity ? '-∞ dB' : db.toFixed(1) + ' dB';
-
-        // ビジュアルメーター
-        // rmsは0..1の範囲だが通常は小さい。わかりやすく表示するためにスケーリングする。
-        let pct = Math.min(1, rms * 10); // 適宜調整
-        meterBar.style.width = (pct * 100) + '%';
-      }, 60);
-    }
-
-    // ページ離脱時にクリーンアップ
-    window.addEventListener('beforeunload', () => {
-      stop();
-    });
-
-  </script>
+  // initialize UI
+  updateGainUI();
+})();
+</script>
 </body>
 </html>
